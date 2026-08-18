@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# PyInstaller 构建中间产物（exe 走 GitHub Releases 发布，不进 git）
+build/
+dist/
+*.spec
+
+# 运行时日志
+*.log
