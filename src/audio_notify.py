@@ -4,7 +4,8 @@ WeChatMuteAlert —— 静音环境下的微信 / 企业微信新消息强提醒
 
 原理：
     微信收到他人消息时会渲染提示音，其 Windows 音频会话随之变为 Active。
-    本工具轮询音频会话，发现目标进程开始发声即弹出置顶红色横幅。
+    本工具监听音频会话状态变化事件（IAudioSessionEvents 回调），
+    目标进程开始发声即弹出置顶红色横幅，无需轮询、不漏短提示音。
     不读消息内容、不注入微信进程、不依赖微信版本。
 
 界面：
@@ -20,6 +21,9 @@ WeChatMuteAlert —— 静音环境下的微信 / 企业微信新消息强提醒
 import os
 import sys
 
+# 音频会话事件回调要求 COM 以 MTA 模式运行；必须在 comtypes/pycaw 导入前声明
+sys.coinit_flags = 0
+
 # PyInstaller --noconsole 打包后 stdout/stderr 为 None，print 会抛异常，先接管
 if sys.stdout is None:
     sys.stdout = open(os.devnull, 'w')
@@ -34,6 +38,7 @@ import tkinter as tk
 from tkinter import ttk, Toplevel
 
 from pycaw.pycaw import AudioUtilities
+from pycaw import callbacks
 
 user32 = ctypes.windll.user32
 
@@ -51,7 +56,7 @@ FG_TITLES = {
 DEBOUNCE_SECONDS = 10  # 同一进程两次提醒最小间隔，防止连发消息刷屏
 BANNER_ROUNDS = 1     # 每次提醒连续弹几轮横幅
 BANNER_MS = 60000       # 每轮横幅持续毫秒数
-POLL_SECONDS = 0.5     # 会话轮询间隔（提示音持续 1~2 秒，不会漏）
+POLL_SECONDS = 0.5     # 保活循环间隔（事件由 COM 主动推送，无需快速轮询）
 HEARTBEAT_SECONDS = 300  # 心跳周期：诊断"何时死/资源状况"用
 __VERSION__ = '1.0.0'    # 版本号：多机排查时对得上号
 START_TS = time.time()   # 本次启动时间戳（算运行时长）
@@ -125,22 +130,91 @@ def log(msg):
         pass
 
 
-# ==================== 会话采集 ====================
+# ==================== 事件监听（取代轮询） ====================
+# 方案：注册 IAudioSessionEvents / IAudioSessionNotification 回调，
+# 由系统在会话状态变化时主动通知，漏检窗口从"0.5s 采样周期"降到毫秒级。
+
+last_notify = {}  # 进程名 -> 上次提醒时刻，10s 去抖
 
 
-def active_targets():
-    """返回当前 Active 的目标进程名集合"""
-    out = set()
+def handle_sound_start(name):
+    """目标进程开始发声（事件入口）：去抖 + 前台判断 + 投队列"""
+    if fg_title() == FG_TITLES.get(name):  # 正在使用该软件，不提醒
+        return
+    now = time.time()
+    if now - last_notify.get(name, 0) > DEBOUNCE_SECONDS:
+        last_notify[name] = now
+        notify_queue.put(TARGETS[name])
+        log('notify: %s' % name)
+
+
+class SessionEvents(callbacks.AudioSessionEvents):
+    """单个会话的状态监听：只在 Inactive -> Active 上升沿触发提醒"""
+
+    def __init__(self, pid, name):
+        super().__init__()
+        self.pid = pid
+        self.name = name
+        self.was_active = False
+
+    def on_state_changed(self, new_state, new_state_id):
+        if new_state_id == 2:  # Expired：会话结束，留痕
+            log('session expired: %s' % self.name)
+            self.was_active = False
+            return
+        active = new_state_id == 1
+        if active and not self.was_active:
+            log('session active: %s' % self.name)
+            handle_sound_start(self.name)
+        elif self.was_active and not active:
+            log('session inactive: %s' % self.name)
+        self.was_active = active
+
+
+class SessionNotif(callbacks.AudioSessionNotification):
+    """会话管理器级通知：新会话创建时，命中 TARGETS 才注册状态监听"""
+
+    def on_session_created(self, new_session):
+        try:
+            ev = _register_session(new_session)
+            if ev is not None:
+                # 注册后立即补查一次状态，防"创建即 Active"的窗口期漏检
+                try:
+                    if new_session.State == 1:
+                        handle_sound_start(ev.name)
+                except Exception:
+                    pass
+        except Exception as e:
+            log('on session created error: %r' % e)
+
+
+_EVENTS = []  # 持有回调引用，防 comtypes COMObject 被 GC 导致事件失效
+
+
+def _register_session(sess):
+    """会话命中 TARGETS 则注册状态监听；返回 SessionEvents 或 None"""
     try:
-        for s in AudioUtilities.GetAllSessions():
-            # State==1 即 Active 正在渲染；s.Process 可能为 None（系统会话）
-            if s.State == 1 and s.Process is not None:
-                name = s.Process.name()
-                if name in TARGETS:
-                    out.add(name)
+        pid = sess.ProcessId
+    except Exception:
+        return None
+    try:
+        proc_obj = sess.Process
+        if proc_obj is None:
+            return None
+        name = proc_obj.name()
+    except Exception:
+        return None
+    if name not in TARGETS:
+        return None
+    ev = SessionEvents(pid=pid, name=name)
+    try:
+        sess.register_notification(ev)
     except Exception as e:
-        log('session enum error: %r' % e)
-    return out
+        log('register session events failed: %r' % e)
+        return None
+    _EVENTS.append(ev)
+    log('watch session: %s pid=%d' % (name, pid))
+    return ev
 
 
 def fg_title():
@@ -155,7 +229,7 @@ def fg_title():
 
 
 # ==================== 状态窗 + 横幅 ====================
-notify_queue = queue.Queue()  # 后台轮询线程 -> UI 线程（元素为横幅文案）
+notify_queue = queue.Queue()  # 后台监听线程 -> UI 线程（元素为横幅文案）
 
 
 def _make_tray_image():
@@ -247,7 +321,7 @@ class App(tk.Tk):
                 self.icon.stop()  # 停托盘
         except Exception:
             pass
-        self.destroy()  # 关窗口，daemon 轮询线程随之结束
+        self.destroy()  # 关窗口，daemon 监听线程随之结束
 
     # ---------- 横幅 ----------
     def _cancel_rounds(self):
@@ -324,36 +398,54 @@ class App(tk.Tk):
         self.after(300, self._pump)
 
 
-# ==================== 后台轮询线程 ====================
+# ==================== 后台监听线程（事件驱动） ====================
 
 
-def poll_loop():
-    """后台线程：轮询音频会话，目标进程开始发声即投递提醒事件"""
-    # COM 有线程隔离：后台线程用 COM 前必须初始化，否则每次枚举都报
-    # "尚未调用 CoInitialize"（修复该错误刷爆日志且无法枚举会话的问题）
+def listen_loop():
+    """后台线程：监听音频会话状态变化事件（取代轮询，不漏短提示音）"""
     import comtypes
+    # 必须用 MTA 初始化（CoInitializeEx 无参时读 sys.coinit_flags=0）；
+    # 不能调 CoInitialize()，它硬编码 STA，事件回调在 STA 线程上无法派发
     try:
-        comtypes.CoInitialize()
+        comtypes.CoInitializeEx()
     except Exception as e:
-        log('CoInitialize failed: %r' % e)
-    prev = set()
-    last_notify = {}
-    log('monitoring started: %s' % ', '.join(sorted(TARGETS)))
-    # 心跳与资源采样：psutil（pycaw 自带依赖）取本进程 RSS/CPU/线程数，
-    # 每 5 分钟一条，诊断"何时死/资源异常"的关键指标
+        log('CoInitializeEx failed: %r' % e)
+
     import psutil
     proc = psutil.Process()
     proc.cpu_percent(interval=None)  # 首次调用仅初始化基准，不阻塞
-    last_beat = 0.0
+
+    log('monitoring started (event-driven): %s' % ', '.join(sorted(TARGETS)))
+    mgr = AudioUtilities.GetAudioSessionManager()
+    if mgr is None:
+        log('session manager unavailable')
+        return
+
+    notifier = SessionNotif()
+    try:
+        mgr.RegisterSessionNotification(notifier)
+        _EVENTS.append(notifier)
+    except Exception as e:
+        log('register session notification failed: %r' % e)
+    # 关键：必须先调用一次 GetSessionEnumerator，否则 on_session_created 不触发
+    try:
+        mgr.GetSessionEnumerator()
+    except Exception as e:
+        log('get session enumerator failed: %r' % e)
+
+    # 基线：为启动前就已存在且命中 TARGETS 的会话注册状态监听
+    try:
+        for s in AudioUtilities.GetAllSessions():
+            _register_session(s)
+    except Exception as e:
+        log('baseline session scan error: %r' % e)
+
+    # 保活循环：事件由 COM 主动推送，这里只负责线程存活 + 心跳诊断
+    last_beat = time.time()
     while True:
         try:
             now = time.time()
-            t0 = now  # 本轮开始时刻，算单轮耗时
-            cur = active_targets()
-            elapsed = time.time() - t0  # 单轮耗时
-            if elapsed > 1.0:  # 正常应 <50ms；>1s 说明系统卡或 COM 阻塞
-                log('slow poll: %.2fs' % elapsed)
-            if now - last_beat >= HEARTBEAT_SECONDS:  # 到心跳周期
+            if now - last_beat >= HEARTBEAT_SECONDS:
                 last_beat = now
                 try:
                     log('alive: up=%dmin rss=%.1fMB cpu=%.1f%% threads=%d' % (
@@ -363,21 +455,9 @@ def poll_loop():
                         proc.num_threads()))
                 except Exception:
                     log('alive: up=%dmin' % int((now - START_TS) // 60))
-            for name in sorted(cur - prev):        # 新出现 = 开始发声
-                log('session start: %s' % name)
-                if fg_title() == FG_TITLES[name]:  # 正在使用该软件
-                    continue
-                if now - last_notify.get(name, 0) > DEBOUNCE_SECONDS:
-                    last_notify[name] = now
-                    notify_queue.put(TARGETS[name])
-                    log('notify: %s' % name)
-            for name in sorted(prev - cur):        # 消失 = 停止发声
-                log('session stop: %s' % name)
-            prev = cur
-            time.sleep(POLL_SECONDS)
         except Exception as e:
-            log('poll error: %r' % e)
-            time.sleep(1)
+            log('beat error: %r' % e)
+        time.sleep(POLL_SECONDS)
 
 
 # ==================== 单实例与入口 ====================
@@ -407,7 +487,7 @@ def main():
         __VERSION__, os.getpid(), getattr(sys, 'frozen', False)))
     _enable_fault_handler()  # 硬崩溃自动留堆栈
     app = App()
-    threading.Thread(target=poll_loop, daemon=True).start()
+    threading.Thread(target=listen_loop, daemon=True).start()
     app.mainloop()
 
 
