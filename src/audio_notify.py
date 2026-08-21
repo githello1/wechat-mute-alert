@@ -49,8 +49,8 @@ FG_TITLES = {
     'WXWork.exe': '企业微信',
 }
 DEBOUNCE_SECONDS = 10  # 同一进程两次提醒最小间隔，防止连发消息刷屏
-BANNER_ROUNDS = 10     # 每次提醒连续弹几轮横幅
-BANNER_MS = 6000       # 每轮横幅持续毫秒数
+BANNER_ROUNDS = 1     # 每次提醒连续弹几轮横幅
+BANNER_MS = 60000       # 每轮横幅持续毫秒数
 POLL_SECONDS = 0.5     # 会话轮询间隔（提示音持续 1~2 秒，不会漏）
 HEARTBEAT_SECONDS = 300  # 心跳周期：诊断"何时死/资源状况"用
 __VERSION__ = '1.0.0'    # 版本号：多机排查时对得上号
@@ -194,6 +194,8 @@ class App(tk.Tk):
 
         # 集合登记所有在屏横幅：目标软件到前台时全部收起，多横幅不残留
         self.tops = set()
+        # 待执行的横幅轮次定时器：前台打断时统一取消，防"关掉目标软件后横幅又弹"
+        self._round_timers = set()
 
         # 点窗口 X = 隐藏到托盘（防误退，真正退出走按钮/托盘菜单）
         self.protocol('WM_DELETE_WINDOW', self.hide_to_tray)
@@ -248,8 +250,21 @@ class App(tk.Tk):
         self.destroy()  # 关窗口，daemon 轮询线程随之结束
 
     # ---------- 横幅 ----------
+    def _cancel_rounds(self):
+        """取消所有待执行的横幅轮次定时器（目标软件回前台后不再续弹）"""
+        n = len(self._round_timers)
+        for tid in self._round_timers:
+            try:
+                self.after_cancel(tid)
+            except Exception:
+                pass
+        self._round_timers.clear()
+        if n:
+            log('banner rounds cancelled: %d (target foreground)' % n)
+
     def _show_one(self, remaining, text):
         if fg_title() in FG_TITLES.values():  # 正在使用目标软件，断链不弹
+            self._cancel_rounds()  # 关键修复：取消后续轮次，防"关掉目标后横幅又弹"
             return
         top = Toplevel(self)
         top.overrideredirect(True)
@@ -275,7 +290,15 @@ class App(tk.Tk):
                 pass
         top.after(BANNER_MS, _cleanup)
         if remaining > 1:
-            self.after(BANNER_MS, lambda: self._show_one(remaining - 1, text))
+            # 注册下一轮定时器，便于"目标软件回前台"时统一取消（防关掉后横幅又弹）
+            holder = {}
+
+            def _next_round():
+                self._round_timers.discard(holder['tid'])
+                self._show_one(remaining - 1, text)
+
+            holder['tid'] = self.after(BANNER_MS, _next_round)
+            self._round_timers.add(holder['tid'])
 
     def _pump(self):
         """300ms 巡检：目标到前台收起全部横幅 + 消费新事件"""
@@ -283,6 +306,7 @@ class App(tk.Tk):
             if self.tops and fg_title() in FG_TITLES.values():
                 log('banner collapse: %d collapsed (target foreground)'
                     % len(self.tops))
+                self._cancel_rounds()  # 关键修复：取消剩余轮次，防"关掉目标后横幅又弹"
                 for t in list(self.tops):
                     try:
                         t.destroy()
